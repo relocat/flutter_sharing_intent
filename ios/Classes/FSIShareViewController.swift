@@ -118,6 +118,12 @@ open class FSIShareViewController: SLComposeServiceViewController {
     /// the output of current phone cameras.
     private static let kMaxImagePixelCount = 25_000_000
 
+    /// Largest video duration, in milliseconds, reported to the host app.
+    /// The duration comes from an untrusted file: a finite but huge value
+    /// would trap in `Int(_:)` and kill the extension, so it is clamped.
+    /// `Int32.max` ms (about 24.8 days) fits `Int` on every platform.
+    private static let kMaxReportedVideoDurationMs = Double(Int32.max)
+
     /// File extension used when an image type has no preferred extension.
     private static let kFallbackImageExtension = "img"
 
@@ -702,10 +708,15 @@ open class FSIShareViewController: SLComposeServiceViewController {
     private func getSharedMediaFile(forVideo: URL) -> SharingFile? {
         dispatchPrecondition(condition: .onQueue(stateQueue))
         let asset = AVAsset(url: forVideo)
-        // An indefinite or invalid duration is NaN or infinite, and converting
-        // that to Int traps and kills the extension: report 0 instead.
+        // An indefinite or invalid duration is NaN or infinite, and a crafted
+        // file can carry a finite but out-of-range one; converting either to
+        // Int traps and kills the extension. Report 0 for a non-finite or
+        // negative value and clamp the rest to a range Int always holds.
         let seconds = CMTimeGetSeconds(asset.duration)
-        let duration = seconds.isFinite ? (seconds * 1000).rounded() : 0
+        let milliseconds = (seconds * 1000).rounded()
+        let duration = milliseconds.isFinite && milliseconds > 0
+            ? min(milliseconds, Self.kMaxReportedVideoDurationMs)
+            : 0
         guard let thumbnailPath = newThumbnailPath() else {
             return SharingFile(value: forVideo.absoluteString, mimeType: forVideo.mimeType(), thumbnail: nil, duration: Int(duration), type: .video)
         }
