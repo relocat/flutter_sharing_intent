@@ -5,6 +5,7 @@
 // Uses model name `SharingFile` (same fields as SharedMediaFile) where `value` = path
 
 import AVFoundation
+import ImageIO
 import MobileCoreServices
 import Social
 import UIKit
@@ -110,6 +111,18 @@ open class FSIShareViewController: SLComposeServiceViewController {
     /// Mirrors the Android plugin cap (16 MiB). Prevents an untrusted source app from
     /// exhausting the App Group container storage via an unbounded Data blob.
     private static let kMaxRawDataBytes = 16 * 1024 * 1024
+
+    /// Cap on the pixel count of a `UIImage` delivered as an object. A share
+    /// extension has a small memory limit (about 120 MB): re-encoding a huge
+    /// decoded bitmap would get the extension killed. 25 megapixels is above
+    /// the output of current phone cameras.
+    private static let kMaxImagePixelCount = 25_000_000
+
+    /// File extension used when an image type has no preferred extension.
+    private static let kFallbackImageExtension = "img"
+
+    /// MIME type used when an image type has no preferred MIME type.
+    private static let kFallbackMimeType = "application/octet-stream"
 
     /// App Group container directory that holds one sub-directory per shared
     /// item, `<container>/flutter_sharing_intent/<UUID>/<name>` (FSI-105).
@@ -349,8 +362,10 @@ open class FSIShareViewController: SLComposeServiceViewController {
             if let saved = writeTempImage(img) {
                 sharedMedia.append(saved)
             }
-        } else if let raw = data as? Data, let img = UIImage(data: raw) {
-            if let saved = writeTempImage(img) {
+        } else if let raw = data as? Data {
+            // The original bytes are written as they are. Decoding and
+            // re-encoding to PNG could exceed the extension memory limit.
+            if let saved = writeRawImage(raw) {
                 sharedMedia.append(saved)
             }
         }
@@ -402,14 +417,65 @@ open class FSIShareViewController: SLComposeServiceViewController {
     }
     
     // MARK: - Helpers: write temp image
+    /// Stages an image delivered as raw `Data` without decoding it. Only the
+    /// header is read (ImageIO), to confirm that it is an image and to pick the
+    /// file extension. Runs on the state queue.
+    private func writeRawImage(_ raw: Data) -> SharingFile? {
+        // SECURITY (FSI-92): same cap as the generic Data path.
+        guard raw.count <= Self.kMaxRawDataBytes else {
+            log("oversize image Data rejected (\(raw.count) bytes > \(Self.kMaxRawDataBytes) limit)")
+            return nil
+        }
+        guard let source = CGImageSourceCreateWithData(raw as CFData, nil),
+              let typeIdentifier = CGImageSourceGetType(source) as String?,
+              let imageType = Self.imageTypeDetails(for: typeIdentifier)
+        else { return nil }
+        let tempName = "TempImage_\(UUID().uuidString).\(imageType.fileExtension)"
+        guard let dst = newShareDestination(named: tempName) else { return nil }
+        do {
+            try raw.write(to: dst, options: .completeFileProtection)
+            return SharingFile(value: dst.absoluteString, mimeType: imageType.mimeType, thumbnail: nil, duration: nil, type: .image)
+        } catch {
+            log("writeRawImage error: \(error)")
+            removeShareDirectory(of: dst)
+            return nil
+        }
+    }
+
+    /// File extension and MIME type for an image type identifier, or nil if the
+    /// identifier is not an image type.
+    private static func imageTypeDetails(for typeIdentifier: String) -> (fileExtension: String, mimeType: String)? {
+        if #available(iOS 14.0, *) {
+            guard let type = UTType(typeIdentifier), type.conforms(to: .image) else { return nil }
+            return (type.preferredFilenameExtension ?? kFallbackImageExtension,
+                    type.preferredMIMEType ?? kFallbackMimeType)
+        }
+        guard UTTypeConformsTo(typeIdentifier as CFString, kUTTypeImage) else { return nil }
+        let fileExtension = UTTypeCopyPreferredTagWithClass(typeIdentifier as CFString, kUTTagClassFilenameExtension)?.takeRetainedValue() as String?
+        let mimeType = UTTypeCopyPreferredTagWithClass(typeIdentifier as CFString, kUTTagClassMIMEType)?.takeRetainedValue() as String?
+        return (fileExtension ?? kFallbackImageExtension, mimeType ?? kFallbackMimeType)
+    }
+
+    /// A `UIImage` object has no original bytes, so it is re-encoded as PNG, but
+    /// only when the decoded bitmap is within `kMaxImagePixelCount` and the
+    /// encoded result within `kMaxRawDataBytes`. Both checks run before anything
+    /// is staged.
     private func writeTempImage(_ image: UIImage) -> SharingFile? {
+        let pixelCount = Double(image.size.width * image.scale) * Double(image.size.height * image.scale)
+        guard pixelCount > 0, pixelCount <= Double(Self.kMaxImagePixelCount) else {
+            log("UIImage rejected: pixel count out of range")
+            return nil
+        }
+        guard let encoded = image.pngData() else { return nil }
+        guard encoded.count <= Self.kMaxRawDataBytes else {
+            log("encoded UIImage rejected (\(encoded.count) bytes)")
+            return nil
+        }
         let tempName = "TempImage_\(UUID().uuidString).png"
         guard let dst = newShareDestination(named: tempName) else { return nil }
         do {
-            if let d = image.pngData() {
-                try d.write(to: dst, options: .completeFileProtection)
-                return SharingFile(value: dst.absoluteString, mimeType: "image/png", thumbnail: nil, duration: nil, type: .image)
-            }
+            try encoded.write(to: dst, options: .completeFileProtection)
+            return SharingFile(value: dst.absoluteString, mimeType: "image/png", thumbnail: nil, duration: nil, type: .image)
         } catch {
             log("writeTempImage error: \(error)")
         }
@@ -613,7 +679,10 @@ open class FSIShareViewController: SLComposeServiceViewController {
             return false
         }
         do {
-            if FileManager.default.fileExists(atPath: dstURL.path) { try FileManager.default.removeItem(at: dstURL) }
+            // The destination is inside a directory created for this copy, so
+            // nothing exists there. An existing file is never deleted: copyItem
+            // throws on it, and the failure path below removes only the
+            // directory this extension created.
             try FileManager.default.copyItem(at: srcURL, to: dstURL)
             // Re-check what was actually created (the source could have changed
             // after the first check): only a regular file may stay.
@@ -633,7 +702,10 @@ open class FSIShareViewController: SLComposeServiceViewController {
     private func getSharedMediaFile(forVideo: URL) -> SharingFile? {
         dispatchPrecondition(condition: .onQueue(stateQueue))
         let asset = AVAsset(url: forVideo)
-        let duration = (CMTimeGetSeconds(asset.duration) * 1000).rounded()
+        // An indefinite or invalid duration is NaN or infinite, and converting
+        // that to Int traps and kills the extension: report 0 instead.
+        let seconds = CMTimeGetSeconds(asset.duration)
+        let duration = seconds.isFinite ? (seconds * 1000).rounded() : 0
         guard let thumbnailPath = newThumbnailPath() else {
             return SharingFile(value: forVideo.absoluteString, mimeType: forVideo.mimeType(), thumbnail: nil, duration: Int(duration), type: .video)
         }
@@ -643,7 +715,7 @@ open class FSIShareViewController: SLComposeServiceViewController {
         gen.maximumSize = CGSize(width: 360, height: 360)
         
         // Use first second or zero
-        let time = CMTime(seconds: min(1.0, CMTimeGetSeconds(asset.duration)), preferredTimescale: 600)
+        let time = CMTime(seconds: seconds.isFinite ? min(1.0, seconds) : 0, preferredTimescale: 600)
         do {
             let cg = try gen.copyCGImage(at: time, actualTime: nil)
             if let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.8) {
