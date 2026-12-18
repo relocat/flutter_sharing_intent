@@ -726,7 +726,7 @@ open class FSIShareViewController: SLComposeServiceViewController {
         gen.maximumSize = CGSize(width: 360, height: 360)
         
         // Use first second or zero
-        let time = CMTime(seconds: seconds.isFinite ? min(1.0, seconds) : 0, preferredTimescale: 600)
+        let time = CMTime(seconds: seconds.isFinite && seconds > 0 ? min(1.0, seconds) : 0, preferredTimescale: 600)
         do {
             let cg = try gen.copyCGImage(at: time, actualTime: nil)
             if let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.8) {
